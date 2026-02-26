@@ -1,0 +1,327 @@
+
+================================================================================
+1\extractors\__init__.py
+================================================================================
+
+from .qrcode import qrcodes
+from .link import links
+
+================================================================================
+1\extractors\link.py
+================================================================================
+
+from typing import List
+import re
+
+# Регулярки из UrlDet (mlmod-mod1)
+_URL_SCHEME = r'\b(?:https?|ftp)://[^\s]+'
+_WWW_URL    = r'\bwww\.[\w\-]+(?:\.[\w\-]+)+(?:/[^\s]*)?'
+
+_LABEL = r'(?:[\w-]+|xn--[a-z0-9-]+)'
+_TLD   = r'(?:ru|com|рус|рф)'
+_DOMAIN = (
+    rf'\b{_LABEL}(?:\.{_LABEL})*\.{_TLD}'
+    r'(?:/[^\s"\'\)\]\}<>]*)?'
+)
+
+# Объединённый паттерн для поиска ссылок/доменов
+_URL_PATTERN = re.compile(
+    f'(?:{_URL_SCHEME})|(?:{_WWW_URL})|(?:{_DOMAIN})',
+    flags=re.IGNORECASE,
+)
+
+def links(text: str) -> List[str]:
+    """
+    Извлекает все ссылки, похожие на URL/домен, из текста.
+
+    :param text:
+        Строка с текстом.
+    :return:
+        Список уникальных ссылок (в порядке появления в тексте).
+    """
+
+    candidates = _URL_PATTERN.findall(text)
+
+    links: List[str] = []
+    seen = set()
+
+    for url in candidates:
+        cleaned = url.rstrip(".,;:!?)]}")
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            links.append(cleaned)
+
+    return links
+
+================================================================================
+1\extractors\qrcode.py
+================================================================================
+
+from typing import List
+from PIL.Image import Image
+from ultralytics import YOLO
+
+try:
+    from pyzbar.pyzbar import decode
+except ImportError:
+    import pip
+    
+    pip.main(['install', 'pyzbar'])
+
+    from pyzbar.pyzbar import decode
+
+def qrcodes(image: Image, model: YOLO, threshold:float=0.0) -> List[str]:
+    """
+    Извлекает изображение всех QR кодов
+
+    :param image:
+        Входное изображение.
+    :param model:
+        YOLO сеть настроеная на детекцию QR кода.
+    :param threshold:
+        Порог принятия решения является ли область изображения QR кодом.
+    :return:
+        Пустой список или список строк содержащих в QR кодах.
+    """
+
+    qrcode_image_list: List[Image] = []
+    
+    results = model(image, verbose=False)
+
+    w, h = image.size
+
+    qr_contents: List[str] = []
+    seen_qr = set()
+
+    for r in results:
+        if r.boxes is None or len(r.boxes) == 0:
+            continue
+
+        confs = r.boxes.conf.cpu().tolist()
+        boxes = r.boxes.xyxy.cpu().tolist()
+
+        for c, b in zip(confs, boxes):
+            if c > threshold:
+                x1, y1, x2, y2 = b
+                left   = max(0, min(x1, x2))
+                top    = max(0, min(y1, y2))
+                right  = min(w, max(x1, x2))
+                bottom = min(h, max(y1, y2))
+                
+                qr_crop = image.crop((int(left), int(top), int(right), int(bottom)))
+
+                for qr_text in get_info(qr_crop):
+                    if not qr_text:
+                        continue
+                    if qr_text not in seen_qr:
+                        seen_qr.add(qr_text)
+                        qr_contents.append(qr_text)
+
+
+    # если YOLO ничего не нашла, decode по всей картинке
+    if not qr_contents:
+        for qr_text in get_info(image):
+            if qr_text and qr_text not in seen_qr:
+                seen_qr.add(qr_text)
+                qr_contents.append(qr_text)
+
+    return qr_contents
+
+
+def get_info(qr_crop: Image) -> List[str]:
+    '''
+    Read information from QR code
+    '''
+    decoded_data = decode(qr_crop)
+
+    out: List[str] = []
+    for obj in decoded_data:
+        try:
+            out.append(obj.data.decode("utf-8"))
+        except Exception:
+            pass
+
+    return out
+
+================================================================================
+1\model.py
+================================================================================
+
+import json
+from typing import Any, List
+
+import torch
+import numpy as np
+import triton_python_backend_utils as pb_utils
+from PIL import Image
+import os
+
+import extractors
+from .qwen import convert_to_stream
+from ultralytics import YOLO
+
+
+class TritonPythonModel:
+    def initialize(self, args) -> None:
+        self.model_config = json.loads(args["model_config"])
+
+        if args['model_instance_kind'] == 'GPU':
+            device = torch.device(f'cuda:{args['model_instance_device_id']}')
+        else:
+            device = torch.device('cpu')
+
+        weights_path = os.path.join(pb_utils.get_model_dir(), 'weights')
+        weights_file_name = 'yolo_qrcode_v_3.0.pt'
+        self.model = YOLO(os.path.join(weights_path, weights_file_name))
+        self.model.to(device)
+        pb_utils.Logger.log_info(f"YOLO models (weights file name:{weights_file_name}) successfuly loaded to {device}.")
+
+    def execute(self, requests: list[Any]) -> list[Any]:
+        responses = []
+
+        for request in requests:
+            image = pb_utils.get_input_tensor_by_name(request, "image")
+
+            qwen_stream = pb_utils.Tensor("input_stream", np.array(convert_to_stream(image), dtype=np.object_))
+
+            parts = self.predict('general-qwen2.5-vl-7b', [qwen_stream] , ['text_output'])[0]
+
+            parts = parts.as_numpy()
+            parts = parts.reshape([1])
+
+            full_text = "".join(p.decode("utf-8", errors="replace") for p in parts).strip()
+
+            links_from_model_field = []
+
+            # Пытаемся интерпретировать ответ как JSON
+            try:
+                parsed = json.loads(full_text)
+                if isinstance(parsed, dict):
+                    if "links" in parsed: 
+                        links_from_model_field = parsed["links"]
+            except json.JSONDecodeError:
+                pass
+
+            # Совмещение списков ссылок
+            seen = set()
+            seen.update(links_from_model_field + extractors.links(full_text))
+
+            image = Image.fromarray(image.as_numpy())
+
+            # Формируем отчет
+            text = json.dumps(
+                [
+                    {
+                        "targetUrls": list(seen),
+                        "qrCodes": extractors.qrcodes(image, self.model, threshold=0.25),
+                    }
+                ]
+            )
+
+            response_tensor = pb_utils.Tensor(
+                "output", 
+                np.array([text], dtype=np.object_)
+            )
+            
+            response = pb_utils.InferenceResponse(output_tensors=[response_tensor])
+            responses.append(response)
+
+        return responses
+    
+    @staticmethod
+    def predict(
+        model_name: str, inputs, output_names: List[str]
+    ):
+        infer_request = pb_utils.InferenceRequest(
+            model_name=model_name,
+            inputs=inputs,
+            requested_output_names=output_names,
+        )
+        infer_response = infer_request.exec()
+
+        if infer_response.has_error():
+            raise pb_utils.TritonModelException(infer_response.error().message())
+
+        return infer_response.output_tensors()
+
+================================================================================
+1\qwen.py
+================================================================================
+
+from io import BytesIO
+from PIL import Image
+import base64
+import json
+import numpy as np
+
+
+__messages = [
+  {
+    "role": "user",
+    "content": [
+      { "type": "image" },
+      {
+        "type": "text",
+        "text": "Прочитай весь текст на изображении."
+      },
+      {
+        "type": "text",
+        "text": "Верни ответ строго в виде JSON с полями:\n{\n  \"full_text\": \"<полный распознанный текст>\",\n  \"links\": [\"<ссылка1>\", \"<ссылка2>\", ...]\n}\n" 
+      },
+      {
+        "type": "text",
+        "text": "В массив links перечисли все строки, которые выглядят как URL или доменные имена (например, www.site.com, site.com, https://site.com, нашдом.рф). Не добавляй лишний текст вне JSON."
+      }
+    ]
+  }
+]
+
+
+def __pil_to_base64(pil_img: Image.Image) -> str:
+    buf = BytesIO()
+    pil_img.save(buf, format="JPEG")
+    return base64.b64encode(buf.getvalue()).decode("utf-8")
+
+def __convert_to_stream(img: Image.Image, parameters=None) -> str:
+    payload = {
+        "prompt": __messages,
+        "images": [__pil_to_base64(img)],
+        "parameters": parameters or {}
+    }
+    return json.dumps(payload)
+
+
+def convert_to_stream(image):
+    image = image.as_numpy()
+    image = Image.fromarray(image).convert('RGB')
+
+    MIN_SIDE = 28
+
+    image.thumbnail((1080, 1080))
+    w, h = image.size
+    if w < MIN_SIDE or h < MIN_SIDE:
+        new_w = max(w, MIN_SIDE)
+        new_h = max(h, MIN_SIDE)
+        image = image.resize((new_w, new_h))
+
+    stream = __convert_to_stream(image, parameters={"max_new_tokens": 512})
+
+    return np.array([stream], dtype=np.object_)
+    
+config.pbtxt 
+backend: "python"
+max_batch_size: 0
+input: [
+    {
+        name: "image"
+        data_type: TYPE_UINT8
+        dims: [-1, -1, -1]
+    }
+]
+output: [
+    {
+        name: "output"
+        data_type: TYPE_STRING
+        dims: [ -1 ]
+    }
+]
